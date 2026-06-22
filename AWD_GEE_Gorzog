@@ -1,0 +1,875 @@
+// ============================================================
+// UTTAR PRADESH — AWD CROP SUITABILITY DASHBOARD  v1.0
+// ============================================================
+// Author  : GorZog
+// Project : projects/hannibal-is-at-the-gates
+// Source  : Final_AWD_Suitability_19-06_23-18.xlsx
+//           (Sheets: Sheet1 + AWD_Audit + AWD_Weighting + AWD_Criteria_Logic)
+//
+// TWO SCORING METHODS (selectable via UI):
+//   A. Limiting Factor (FAO strict): any breach → EXCLUDED; overall = min class
+//   B. Weighted Score: only RF water-balance excess is hard gate;
+//      5 criteria weighted (soil texture weight = 0 per Excel);
+//      weights: Temp=0.200, Irrig=0.1998, GW=0.2003, SOC=0.200, SM=0.1998
+//      Cutoffs: score>=2.5→High, >=1.5→Moderate, else Low
+//
+// SATELLITE LAYERS:
+//   CFSv2 Temp (20yr Kharif), CFSv2 Precip CV (dekadal),
+//   ERA5-Land Rainfall, MODIS NDVI, FIRMS Fire, VIIRS Nighttime Lights,
+//   FABDEM Elevation, FABDEM Slope, FABDEM Hillshade
+//
+// UI: Dark theme | Date pickers | Layer selector | Method selector
+//     14 threshold sliders | 5 weight sliders | Click-to-info | NDVI chart
+//     Export-to-Drive button
+// ============================================================
+
+// ── SECTION 0 : ASSETS & MAP SETUP ───────────────────────
+var upDistricts = ee.FeatureCollection(
+  'projects/hannibal-is-at-the-gates/assets/Uttar_Pradesh_Districts_4326');
+// NOTE: district name property is 'DISTRICT' — must match shapefile exactly.
+// Verify names if join fails (JALUN vs JALAUN, BHADOHI vs SANT RAVIDAS NAGAR etc.)
+
+var roi = upDistricts.geometry().bounds();
+Map.centerObject(upDistricts, 7);
+Map.setOptions('HYBRID');
+Map.style().set('cursor', 'crosshair');
+
+// ── SECTION 1 : EMBEDDED DISTRICT DATA (75 districts) ────
+// Source: Excel Sheet1 + AWD_Audit
+// d=DISTRICT, rf=Seasonal_RF_mm, twd=Total_Water_Demand_mm
+// wb=WaterBalance_Gate('OK'|'EXCL'), t=Temp_C, ir=Irrig_density/1000ha
+// gw=GW_Stage_Extraction_%, sx=Sand_%,  soc=SOC_g/kg
+// sm=RZSM_Kharif_m3m3,  tx=texture('loam'|'clay'|'sandy')
+// ─────────────────────────────────────────────────────────
+var DD = [
+  // WESTERN UP
+  {d:'AGRA',               rf:998,  twd:1410, wb:'OK',   t:28.52, ir:46.8,  gw:116.2, sx:0.00, soc:9.07,  sm:0.226, tx:'loam'},
+  {d:'ALIGARH',            rf:901,  twd:1498, wb:'OK',   t:28.27, ir:151.1, gw:88.8,  sx:3.86, soc:8.62,  sm:0.241, tx:'loam'},
+  {d:'BAGHPAT',            rf:748,  twd:1563, wb:'OK',   t:27.91, ir:164.4, gw:99.9,  sx:5.52, soc:14.43, sm:0.223, tx:'loam'},
+  {d:'BIJNOR',             rf:900,  twd:1638, wb:'OK',   t:26.69, ir:183.2, gw:79.7,  sx:12.6, soc:10.45, sm:0.229, tx:'loam'},
+  {d:'BUDAUN',             rf:965,  twd:1579, wb:'OK',   t:27.78, ir:124.4, gw:94.9,  sx:5.97, soc:18.51, sm:0.256, tx:'loam'},
+  {d:'BULANDSHAHR',        rf:872,  twd:1598, wb:'OK',   t:28.08, ir:232.8, gw:61.5,  sx:8.90, soc:11.40, sm:0.228, tx:'loam'},
+  {d:'ETAH',               rf:1008, twd:1376, wb:'OK',   t:28.24, ir:171.1, gw:54.0,  sx:1.37, soc:13.83, sm:0.248, tx:'loam'},
+  {d:'ETAWAH',             rf:1010, twd:1435, wb:'OK',   t:28.43, ir:91.8,  gw:76.0,  sx:0.00, soc:9.96,  sm:0.226, tx:'loam'},
+  {d:'FARRUKHABAD',        rf:1068, twd:1710, wb:'OK',   t:28.14, ir:129.7, gw:71.4,  sx:18.4, soc:13.87, sm:0.243, tx:'loam'},
+  {d:'FIROZABAD',          rf:994,  twd:1403, wb:'OK',   t:28.46, ir:62.6,  gw:111.0, sx:0.00, soc:9.47,  sm:0.234, tx:'loam'},
+  {d:'GAUTAM BUDDHA NAGAR',rf:858,  twd:1278, wb:'OK',   t:28.30, ir:44.9,  gw:146.8, sx:0.00, soc:9.17,  sm:0.232, tx:'loam'},
+  {d:'GHAZIABAD',          rf:787,  twd:1501, wb:'OK',   t:28.09, ir:113.1, gw:62.4,  sx:4.30, soc:7.99,  sm:0.231, tx:'loam'},
+  {d:'HAPUR',              rf:874,  twd:1500, wb:'OK',   t:27.69, ir:218.0, gw:61.1,  sx:4.30, soc:10.03, sm:0.214, tx:'loam'},
+  {d:'HATHRAS',            rf:952,  twd:1435, wb:'OK',   t:28.37, ir:90.0,  gw:58.3,  sx:0.00, soc:13.73, sm:0.249, tx:'loam'},
+  {d:'KASGANJ',            rf:929,  twd:2046, wb:'OK',   t:28.14, ir:188.0, gw:88.7,  sx:37.6, soc:13.36, sm:0.238, tx:'sandy'},
+  {d:'MAINPURI',           rf:1045, twd:1263, wb:'OK',   t:28.29, ir:134.1, gw:72.2,  sx:0.15, soc:8.23,  sm:0.229, tx:'clay'},
+  {d:'MATHURA',            rf:936,  twd:1413, wb:'OK',   t:28.66, ir:76.3,  gw:65.0,  sx:0.00, soc:13.11, sm:0.228, tx:'clay'},
+  {d:'MEERUT',             rf:912,  twd:1469, wb:'OK',   t:27.33, ir:141.5, gw:66.2,  sx:2.41, soc:11.49, sm:0.212, tx:'clay'},
+  {d:'MORADABAD',          rf:1141, twd:1614, wb:'OK',   t:26.88, ir:189.3, gw:84.3,  sx:11.4, soc:10.40, sm:0.239, tx:'clay'},
+  {d:'MUZAFFARNAGAR',      rf:972,  twd:1546, wb:'OK',   t:26.81, ir:202.8, gw:63.1,  sx:7.03, soc:13.25, sm:0.209, tx:'clay'},
+  {d:'RAMPUR',             rf:1135, twd:1599, wb:'OK',   t:26.90, ir:177.8, gw:96.6,  sx:6.12, soc:13.92, sm:0.244, tx:'clay'},
+  {d:'SAHARANPUR',         rf:999,  twd:1583, wb:'OK',   t:26.43, ir:151.0, gw:86.5,  sx:11.5, soc:17.53, sm:0.208, tx:'clay'},
+  {d:'SAMBHAL',            rf:972,  twd:1618, wb:'OK',   t:27.62, ir:103.6, gw:60.1,  sx:11.4, soc:10.59, sm:0.243, tx:'clay'},
+  {d:'SHAMLI',             rf:852,  twd:1552, wb:'OK',   t:27.21, ir:186.0, gw:100.4, sx:7.03, soc:10.87, sm:0.223, tx:'clay'},
+  // CENTRAL UP
+  {d:'AMBEDKAR NAGAR',     rf:1071, twd:1372, wb:'OK',   t:27.85, ir:312.6, gw:63.7,  sx:0.00, soc:9.57,  sm:0.256, tx:'loam'},
+  {d:'AMETHI',             rf:1079, twd:1454, wb:'OK',   t:27.99, ir:124.4, gw:66.6,  sx:0.00, soc:14.13, sm:0.251, tx:'loam'},
+  {d:'AURAIYA',            rf:1005, twd:1465, wb:'OK',   t:28.36, ir:90.4,  gw:63.1,  sx:0.00, soc:11.78, sm:0.232, tx:'loam'},
+  {d:'AYODHYA',            rf:1058, twd:1367, wb:'OK',   t:27.75, ir:275.1, gw:62.5,  sx:0.00, soc:14.17, sm:0.248, tx:'loam'},
+  {d:'BARA BANKI',         rf:1101, twd:1464, wb:'OK',   t:27.75, ir:345.5, gw:62.2,  sx:0.24, soc:8.44,  sm:0.245, tx:'loam'},
+  {d:'FATEHPUR',           rf:1032, twd:1733, wb:'OK',   t:28.55, ir:72.6,  gw:109.2, sx:19.0, soc:12.37, sm:0.236, tx:'loam'},
+  {d:'HARDOI',             rf:1047, twd:1523, wb:'OK',   t:28.02, ir:258.9, gw:98.3,  sx:3.27, soc:9.86,  sm:0.227, tx:'loam'},
+  {d:'KANNAUJ',            rf:1067, twd:1530, wb:'OK',   t:28.23, ir:88.4,  gw:71.4,  sx:6.89, soc:9.31,  sm:0.229, tx:'loam'},
+  {d:'KANPUR DEHAT',       rf:1000, twd:1483, wb:'OK',   t:28.41, ir:106.2, gw:78.5,  sx:0.00, soc:14.32, sm:0.230, tx:'loam'},
+  {d:'KANPUR NAGAR',       rf:1032, twd:1470, wb:'OK',   t:28.41, ir:166.3, gw:71.0,  sx:4.68, soc:13.42, sm:0.234, tx:'loam'},
+  {d:'LUCKNOW',            rf:1047, twd:1425, wb:'OK',   t:27.98, ir:124.1, gw:91.8,  sx:0.18, soc:8.81,  sm:0.233, tx:'loam'},
+  {d:'MAU',                rf:1282, twd:1393, wb:'OK',   t:28.01, ir:209.1, gw:87.1,  sx:0.00, soc:8.54,  sm:0.258, tx:'clay'},
+  {d:'PILIBHIT',           rf:1324, twd:1534, wb:'OK',   t:26.67, ir:203.4, gw:77.5,  sx:6.71, soc:12.80, sm:0.240, tx:'clay'},
+  {d:'RAE BARELI',         rf:1069, twd:1541, wb:'OK',   t:28.17, ir:179.1, gw:73.6,  sx:5.64, soc:9.72,  sm:0.242, tx:'clay'},
+  {d:'SHAHJAHANPUR',       rf:1103, twd:1554, wb:'OK',   t:27.50, ir:245.8, gw:62.5,  sx:6.03, soc:12.97, sm:0.232, tx:'clay'},
+  {d:'SITAPUR',            rf:1158, twd:1595, wb:'OK',   t:27.56, ir:334.2, gw:58.0,  sx:6.84, soc:13.17, sm:0.237, tx:'clay'},
+  {d:'SULTANPUR',          rf:1065, twd:1448, wb:'OK',   t:27.98, ir:273.1, gw:62.1,  sx:0.00, soc:12.37, sm:0.243, tx:'loam'},
+  {d:'UNNAO',              rf:1051, twd:1640, wb:'OK',   t:28.17, ir:189.7, gw:61.5,  sx:9.52, soc:13.12, sm:0.235, tx:'loam'},
+  {d:'KHERI',              rf:1397, twd:1526, wb:'OK',   t:27.02, ir:209.2, gw:61.1,  sx:7.60, soc:8.44,  sm:0.238, tx:'loam'},
+  // EASTERN UP
+  {d:'AZAMGARH',           rf:1180, twd:1417, wb:'OK',   t:28.03, ir:225.2, gw:60.2,  sx:0.00, soc:12.61, sm:0.247, tx:'loam'},
+  {d:'BALLIA',             rf:1280, twd:1379, wb:'OK',   t:27.99, ir:185.6, gw:62.1,  sx:0.01, soc:15.54, sm:0.255, tx:'loam'},
+  {d:'BASTI',              rf:1263, twd:1431, wb:'OK',   t:27.57, ir:495.7, gw:65.3,  sx:0.00, soc:13.77, sm:0.264, tx:'loam'},
+  {d:'BHADOHI',            rf:957,  twd:1434, wb:'OK',   t:28.17, ir:94.0,  gw:70.8,  sx:0.84, soc:13.70, sm:0.287, tx:'loam'},
+  {d:'CHANDAULI',          rf:1161, twd:1530, wb:'OK',   t:27.45, ir:62.9,  gw:81.2,  sx:10.7, soc:9.31,  sm:0.262, tx:'loam'},
+  {d:'DEORIA',             rf:1372, twd:1405, wb:'OK',   t:27.72, ir:430.2, gw:71.1,  sx:0.00, soc:9.53,  sm:0.267, tx:'loam'},
+  {d:'GHAZIPUR',           rf:1119, twd:1535, wb:'OK',   t:28.08, ir:121.1, gw:61.1,  sx:9.02, soc:8.43,  sm:0.256, tx:'loam'},
+  {d:'GONDA',              rf:1260, twd:1478, wb:'OK',   t:27.47, ir:329.5, gw:63.1,  sx:0.82, soc:11.76, sm:0.258, tx:'loam'},
+  {d:'GORAKHPUR',          rf:1343, twd:1389, wb:'OK',   t:27.76, ir:306.4, gw:66.2,  sx:0.00, soc:12.69, sm:0.274, tx:'loam'},
+  {d:'JAUNPUR',            rf:1060, twd:1475, wb:'OK',   t:28.17, ir:221.9, gw:70.6,  sx:0.00, soc:12.29, sm:0.257, tx:'loam'},
+  {d:'KAUSHAMBI',         rf:944,  twd:1592, wb:'OK',   t:28.26, ir:54.4,  gw:52.1,  sx:13.4, soc:11.26, sm:0.245, tx:'loam'},
+  {d:'KUSHINAGAR',         rf:1475, twd:1378, wb:'EXCL', t:27.54, ir:345.4, gw:82.6,  sx:0.00, soc:14.54, sm:0.259, tx:'loam'},
+  {d:'MIRZAPUR',           rf:1152, twd:1600, wb:'OK',   t:27.48, ir:38.1,  gw:106.3, sx:14.9, soc:11.01, sm:0.252, tx:'clay'},
+  {d:'PRAYAGRAJ',          rf:1034, twd:1594, wb:'OK',   t:28.08, ir:69.7,  gw:59.1,  sx:13.7, soc:11.38, sm:0.267, tx:'clay'},
+  {d:'SANT KABIR NAGAR',   rf:1356, twd:1429, wb:'OK',   t:27.66, ir:341.2, gw:77.1,  sx:0.00, soc:16.29, sm:0.277, tx:'clay'},
+  {d:'SIDDHARTHNAGAR',     rf:1382, twd:1428, wb:'OK',   t:27.62, ir:278.3, gw:63.7,  sx:0.00, soc:13.73, sm:0.266, tx:'clay'},
+  {d:'SONBHADRA',          rf:1081, twd:1149, wb:'OK',   t:26.65, ir:14.2,  gw:53.9,  sx:0.00, soc:12.09, sm:0.212, tx:'clay'},
+  {d:'VARANASI',           rf:949,  twd:1435, wb:'OK',   t:28.07, ir:124.9, gw:97.2,  sx:5.12, soc:10.96, sm:0.279, tx:'loam'},
+  // WESTERN / CENTRAL REMAINING
+  {d:'AMROHA',             rf:1043, twd:1713, wb:'OK',   t:27.22, ir:213.3, gw:93.7,  sx:16.5, soc:10.14, sm:0.220, tx:'loam'},
+  {d:'BAHRAICH',           rf:1320, twd:1505, wb:'OK',   t:27.27, ir:201.6, gw:58.2,  sx:8.19, soc:9.14,  sm:0.253, tx:'loam'},
+  {d:'BALRAMPUR',          rf:1178, twd:1477, wb:'OK',   t:27.30, ir:181.5, gw:56.6,  sx:3.76, soc:12.00, sm:0.253, tx:'loam'},
+  {d:'BANDA',              rf:998,  twd:1528, wb:'OK',   t:28.34, ir:42.3,  gw:67.8,  sx:9.08, soc:14.37, sm:0.178, tx:'loam'},
+  {d:'BAREILLY',           rf:1226, twd:1483, wb:'OK',   t:27.02, ir:177.3, gw:78.4,  sx:0.00, soc:11.96, sm:0.246, tx:'loam'},
+  {d:'CHITRAKOOT',         rf:1095, twd:1578, wb:'OK',   t:27.52, ir:46.1,  gw:63.2,  sx:9.79, soc:12.62, sm:0.190, tx:'loam'},
+  {d:'HAMIRPUR',           rf:1132, twd:1363, wb:'OK',   t:28.71, ir:26.9,  gw:92.9,  sx:0.00, soc:16.07, sm:0.171, tx:'clay'},
+  {d:'JALAUN',             rf:1073, twd:1325, wb:'OK',   t:28.68, ir:37.3,  gw:72.0,  sx:0.00, soc:8.37,  sm:0.179, tx:'clay'},
+  {d:'JHANSI',             rf:1125, twd:1311, wb:'OK',   t:28.02, ir:31.1,  gw:102.7, sx:0.00, soc:13.54, sm:0.175, tx:'clay'},
+  {d:'LALITPUR',           rf:1205, twd:1156, wb:'EXCL', t:26.50, ir:22.1,  gw:69.1,  sx:0.00, soc:16.47, sm:0.203, tx:'loam'},
+  {d:'MAHOBA',             rf:1129, twd:1379, wb:'OK',   t:28.11, ir:35.6,  gw:64.0,  sx:0.00, soc:12.21, sm:0.194, tx:'clay'},
+  {d:'MAHRAJGANJ',        rf:1463, twd:1374, wb:'EXCL', t:27.90, ir:326.7, gw:76.3,  sx:0.00, soc:16.15, sm:0.266, tx:'clay'},
+  {d:'PRATAPGARH',         rf:1056, twd:1435, wb:'OK',   t:28.20, ir:213.2, gw:77.6,  sx:0.76, soc:17.70, sm:0.252, tx:'clay'},
+  {d:'SHRAWASTI',          rf:1120, twd:1621, wb:'OK',   t:27.30, ir:236.6, gw:59.8,  sx:15.0, soc:14.11, sm:0.251, tx:'clay'},
+];
+
+// ── SECTION 2 : THRESHOLD CONFIGURATION ──────────────────
+// All values are EDITABLE via sliders below. Modify here or use UI.
+// Source: AWD_Criteria_Logic sheet of the Excel
+var T = {
+  // Temperature (°C, 20-yr Kharif mean)
+  te_lo:  15,    // < this → Excluded
+  te_hi:  40,    // > this → Excluded
+  te_ml:  20,    // lower break: 15-20 = Low; 20-25 = Mod
+  te_mh:  25,    // upper break: 25-35 = High; 35-40 = Low
+  te_hl:  35,    // high zone upper limit
+
+  // Irrigation density (per 1000 ha, excluding dugwells)
+  ir_lo:  141.5, // < this → Low;  no exclusion threshold
+  ir_md:  273.1, // this to ir_md → Mod; > → High
+
+  // Groundwater (Stage of Extraction %)
+  gw_ex:  100,   // > this → Excluded (over-exploited)
+  gw_lo:  90,    // 90-100 → Low (Critical)
+  gw_md:  70,    // 70-90  → Mod (Semi-Critical); < 70 → High (Safe)
+
+  // Sand content (%)
+  sx_ex:  50,    // >= this → Excluded
+  sx_lo:  40,    // 40-50  → Low
+  sx_md:  30,    // 30-40  → Mod; < 30 → High
+
+  // SOC (g/kg) — from empirical audit (all UP districts score 2 or 3)
+  so_ex:  2.5,   // < this → Excluded
+  so_lo:  5.0,   // < this → Low
+  so_md:  10.0,  // < this → Mod; >= 10 → High
+
+  // Soil Moisture (m³/m³, RZSM Kharif mean) — texture-dependent
+  sm_ll_ex: 0.125, sm_ll_lo: 0.183, sm_ll_md: 0.240, // Loam (and sandy)
+  sm_cl_ex: 0.260, sm_cl_lo: 0.305, sm_cl_md: 0.350, // Clay
+};
+
+// Weighted model weights (Soil Texture fixed at 0 per Excel AWD_Weighting sheet)
+// Confirmed formula: ws = Σ(weight × score_i) / Σ(weight) ; total weight ≈ 1.0
+var W = {temp:0.2000, irrig:0.1998, gw:0.2003, soc:0.2000, sm:0.1998};
+
+// ── SECTION 3 : CLIENT-SIDE SCORING FUNCTIONS ─────────────
+function sT(t) {
+  // Temperature scoring
+  if (t < T.te_lo || t > T.te_hi) return 0;
+  if (t < T.te_ml || (t >= T.te_hl && t <= T.te_hi)) return 1;
+  if (t < T.te_mh) return 2;
+  return 3; // optimal 25-35 °C
+}
+function sI(ir) {
+  // Irrigation density — no exclusion level
+  if (ir < T.ir_lo) return 1;
+  if (ir < T.ir_md) return 2;
+  return 3;
+}
+function sG(gw) {
+  // Groundwater stage of extraction
+  if (gw > T.gw_ex) return 0;
+  if (gw > T.gw_lo) return 1;
+  if (gw > T.gw_md) return 2;
+  return 3;
+}
+function sX(sx) {
+  // Sand content
+  if (sx >= T.sx_ex) return 0;
+  if (sx >= T.sx_lo) return 1;
+  if (sx >= T.sx_md) return 2;
+  return 3;
+}
+function sC(soc) {
+  // Soil Organic Carbon
+  if (soc < T.so_ex) return 0;
+  if (soc < T.so_lo) return 1;
+  if (soc < T.so_md) return 2;
+  return 3;
+}
+function sSM(sm, tx) {
+  // Root-zone soil moisture — texture-aware
+  var ex = (tx === 'clay') ? T.sm_cl_ex : T.sm_ll_ex;
+  var lo = (tx === 'clay') ? T.sm_cl_lo : T.sm_ll_lo;
+  var md = (tx === 'clay') ? T.sm_cl_md : T.sm_ll_md;
+  if (sm < ex) return 0;
+  if (sm < lo) return 1;
+  if (sm < md) return 2;
+  return 3;
+}
+
+// Master scorer — returns all individual and composite scores
+function score(d) {
+  var st  = sT(d.t),   si  = sI(d.ir),  sg  = sG(d.gw);
+  var sx  = sX(d.sx),  sc  = sC(d.soc), sm  = sSM(d.sm, d.tx);
+  var wb  = (d.wb === 'EXCL');
+
+  // ── Limiting Factor (strict) ──────────────────────────
+  // Hard gates: WB excess  OR  GW over-exploited  OR  Sand >=50%
+  //             OR  SM < texture critical minimum
+  var lf;
+  if (wb || sg === 0 || sx === 0 || sm === 0) {
+    lf = 0; // EXCLUDED
+  } else {
+    lf = Math.min(st, si, sg, sx, sc, sm);
+  }
+
+  // ── Weighted Score (compensatory) ────────────────────
+  // Only WB excess is a hard gate.  Soil texture weight = 0.
+  var ws;
+  if (wb) {
+    ws = 0;
+  } else {
+    // W values sum to 1.0 — score already in 0-3 range
+    ws = st*W.temp + si*W.irrig + sg*W.gw + sc*W.soc + sm*W.sm;
+  }
+  var wc = (ws === 0) ? 0 : (ws >= 2.5) ? 3 : (ws >= 1.5) ? 2 : 1;
+
+  return {lf:lf, wc:wc, ws:ws, st:st, si:si, sg:sg, sx:sx, sc:sc, sm:sm};
+}
+
+// Build ee.Dictionary {DISTRICT_NAME: numeric_score} for any field
+function scoreDict(field) {
+  var obj = {};
+  DD.forEach(function(d) { var s = score(d); obj[d.d] = s[field]; });
+  return ee.Dictionary(obj);
+}
+
+// Paint a district choropleth from a score dictionary
+// Returns: ee.Image with values 0-3 (clipped to UP, districts outside → masked)
+function buildChoro(field) {
+  var dict   = scoreDict(field);
+  var scored = upDistricts.map(function(f) {
+    var nm = f.get('DISTRICT');
+    return f.set('s', ee.Number(dict.get(nm, -1)));
+  });
+  var img = ee.Image(-1).paint({featureCollection: scored, color: 's'});
+  return img.updateMask(img.gte(0));
+}
+
+// ── SECTION 4 : SATELLITE DATA LOADERS ───────────────────
+
+// 4a. CFSv2 — 20-yr Kharif mean temperature
+var cfs       = ee.ImageCollection('NOAA/CFSV2/FOR6H_HARMONIZED');
+var yrs20     = ee.List.sequence(2006, 2025);
+
+var temp20yr  = ee.ImageCollection(yrs20.map(function(y) {
+  var yr = ee.Number(y);
+  return cfs.filterDate(ee.Date.fromYMD(yr,6,1), ee.Date.fromYMD(yr,11,30))
+            .select('Temperature_height_above_ground').mean()
+            .subtract(273.15).set('year', yr);
+})).mean().rename('Temp_C').clip(roi);
+
+// 4b. CFSv2 — Dekadal Precip CV (June-Oct, 15 dekads)
+var dkInfo = [
+  [6,1,10],[6,11,20],[6,21,30],[7,1,10],[7,11,20],[7,21,31],
+  [8,1,10],[8,11,20],[8,21,31],[9,1,10],[9,11,20],[9,21,30],
+  [10,1,10],[10,11,20],[10,21,31]
+];
+var ltaCol = ee.ImageCollection(ee.List(dkInfo).map(function(d) {
+  var dl=ee.List(d), m=ee.Number(dl.get(0)), d1=ee.Number(dl.get(1)), d2=ee.Number(dl.get(2));
+  var yTots = yrs20.map(function(y) {
+    var yr=ee.Number(y);
+    var s=ee.Date.fromYMD(yr,m,d1), e=ee.Date.fromYMD(yr,m,d2).advance(1,'day');
+    return cfs.filterDate(s,e)
+              .select('Precipitation_rate_surface_6_Hour_Average')
+              .mean().multiply(e.difference(s,'second'));
+  });
+  return ee.ImageCollection.fromImages(yTots).mean();
+}));
+var dekMean  = ltaCol.mean();
+var precipCV = ltaCol.reduce(ee.Reducer.stdDev())
+                     .divide(dekMean).multiply(100)
+                     .updateMask(dekMean.gt(0))
+                     .rename('PrecipCV').clip(roi);
+
+// 4c. FABDEM — Elevation, Slope, Hillshade (community catalog)
+var fabdem    = ee.ImageCollection('projects/sat-io/open-datasets/FABDEM');
+print('FABDEM Collection size:', fabdem.size());
+var elevation = fabdem.mosaic().setDefaultProjection('EPSG:3857', null, 30)
+                      .clip(roi).rename('Elevation_m');
+var hillshade = ee.Terrain.hillshade(elevation).clip(roi).rename('Hillshade');
+var slopeDeg  = ee.Terrain.slope(elevation);
+var slopePct  = slopeDeg.divide(180).multiply(Math.PI).tan().multiply(100)
+                        .rename('Slope_pct').clip(roi);
+
+// 4d. Dynamic satellite loaders (use UI date range)
+function era5Rain(s, e) {
+  return ee.ImageCollection('ECMWF/ERA5_LAND/MONTHLY_AGGR')
+    .filterDate(s, e).filterBounds(roi)
+    .select('total_precipitation_sum').sum()
+    .multiply(1000).rename('ERA5_RF_mm').clip(roi);
+}
+function modisNDVI(s, e) {
+  return ee.ImageCollection('MODIS/061/MOD13A2')
+    .filterDate(s, e).filterBounds(roi).select('NDVI')
+    .map(function(i){ return i.multiply(0.0001).copyProperties(i,['system:time_start']); })
+    .mean().rename('NDVI').clip(roi);
+}
+function firmsFireCount(s, e) {
+  // FIRMS rasterizes the LANCE near-real-time MODIS fire/thermal-anomaly
+  // product (the standard MOD14/MYD14 algorithm, Terra+Aqua combined).
+  // Each daily image ALREADY masks out every non-fire pixel — so we must
+  // NOT unmask(0), or the whole ROI gets painted a single solid color
+  // (that was the bug: unmask(0) filled all of UP with one flat fill).
+  // Leaving it masked means only genuine hotspot cells render; everything
+  // else stays transparent and shows the basemap underneath.
+  var fc = ee.ImageCollection('FIRMS')
+    .filterDate(s, e).filterBounds(roi).select('T21')
+    .map(function(i){ return i.gt(330).selfMask(); });
+  return fc.count().rename('Fire_Count').clip(roi).selfMask();
+}
+function mod14Fire(s, e) {
+  // Alternate / cross-check product: MOD14A1 (Terra) daily 1km fire mask.
+  // FireMask classes: 7=low conf, 8=nominal conf, 9=high conf fire.
+  // Tends to give more consistent coverage than the combined FIRMS feed
+  // for a fixed date window — try this if FIRMS looks empty.
+  return ee.ImageCollection('MODIS/061/MOD14A1')
+    .filterDate(s, e).filterBounds(roi).select('FireMask')
+    .map(function(i){ return i.gte(7).selfMask(); })
+    .count().rename('MOD14_FireDays').clip(roi).selfMask();
+}
+function myd14Fire(s, e) {
+  // Same as above, Aqua overpass (different daily transit time — can
+  // catch detections MOD14A1/FIRMS miss, especially afternoon burns).
+  return ee.ImageCollection('MODIS/061/MYD14A1')
+    .filterDate(s, e).filterBounds(roi).select('FireMask')
+    .map(function(i){ return i.gte(7).selfMask(); })
+    .count().rename('MYD14_FireDays').clip(roi).selfMask();
+}
+function viirsNTL(yr) {
+  return ee.ImageCollection('NOAA/VIIRS/DNB/ANNUAL_V21')
+    .filter(ee.Filter.calendarRange(yr, yr, 'year'))
+    .select('maximum').mosaic().clip(roi).rename('NTL_Max');
+}
+
+// ── SECTION 5 : VIS PARAMS ───────────────────────────────
+var PAL_SUIT = ['#d73027','#fc8d59','#fee090','#1a9850']; // Excl→Low→Mod→High
+var VIS = {
+  suit:     {min:0,  max:3,    palette: PAL_SUIT},
+  temp:     {min:25, max:36,   palette:['#313695','#74add1','#e0f3f8','#fdae61','#d73027']},
+  cv:       {min:40, max:80,   palette:['#1a9850','#a6d96a','#fdae61','#d73027']},
+  era5:     {min:300, max:1500,palette:['#ffffb2','#41b6c4','#0868ac']},
+  ndvi:     {min:0.1, max:0.85,palette:['#ffffcc','#c2e699','#31a354','#006837']},
+  fire:     {min:1,  max:80,   palette:['#ffeda0','#fc4e2a','#800026']},
+  ntl:      {min:0,  max:80,   palette:['#070707','#1f1f3a','#f5c518','#ffffff']},
+  elev:     {min:50, max:500,  palette:['#006600','#fff700','#ab7634','#c4d0ff']},
+  slope:    {min:0,  max:8,    palette:['#2166ac','#abd9e9','#fee090','#e34a33']},
+  hillshade:{min:0,  max:255,  palette:['#000000','#ffffff']}
+};
+
+// ── SECTION 6 : UI CONSTRUCTION ──────────────────────────
+var CLR = {
+  bg:'#ffffff', panel:'#ffffff', text:'#1f2328', muted:'#57606a',
+  accent:'#0969da', green:'#1a7f37', orange:'#9a6700', red:'#cf222e',
+  btnG:'#9969b5', btnB:'#2590b8'
+};
+
+function lbl(txt, opts) {
+  var s = {backgroundColor:CLR.panel};
+  Object.keys(opts || {}).forEach(function(k){ s[k] = opts[k]; });
+  return ui.Label(txt, s);
+}
+function divider(title) {
+  return lbl('── ' + title + ' ──', {
+    fontSize:'11px', fontWeight:'bold', color:CLR.accent,
+    margin:'10px 0 4px 4px'});
+}
+function hLine() {
+  return ui.Panel({style:{height:'1px', backgroundColor:'#d0d7de',
+    margin:'8px 4px 6px 4px', stretch:'horizontal'}});
+}
+
+// Only ui.Button has a genuinely supported onClick in the GEE UI API —
+// ui.Panel.onClick and ui.Label.onClick both threw runtime errors when
+// tried (neither actually exists; that was a wrong assumption). Reverting
+// to ui.Button, which DOES support a colored backgroundColor (this is
+// standard practice in published Earth Engine Apps). Text color is set
+// explicitly to guarantee contrast against whatever background renders.
+function actionButton(text, bgColor, onClick) {
+  return ui.Button({
+    label: text,
+    onClick: onClick,
+    style: {
+      backgroundColor: bgColor, color:'#ffffff', fontWeight:'bold',
+      fontSize:'13px', margin:'4px', width:'378px', stretch:'horizontal'
+    }
+  });
+}
+
+// ── Satellite layer registry ─────────────────────────────
+// Each entry is independently toggleable (checkbox) and stacks on the
+// map alongside every other active layer + the AWD choropleth — unlike
+// the old single-select dropdown, multiple satellite layers can now be
+// shown together (e.g. NDVI + Elevation + AWD Suitability at once).
+var SAT_DEFS = {
+  temp:  {name:'Temperature · CFSv2 Kharif (°C)',          vis:VIS.temp,      dateDep:false, get:function(){ return temp20yr; }},
+  cv:    {name:'Precip CV · CFSv2 Dekadal (%)',                 vis:VIS.cv,        dateDep:false, get:function(){ return precipCV; }},
+  era5:  {name:'Kharif Rainfall · ERA5-Land (mm)',              vis:VIS.era5,      dateDep:true,  get:function(s,e){ return era5Rain(s,e); }},
+  ndvi:  {name:'NDVI · MODIS MOD13A2 (Kharif)',                 vis:VIS.ndvi,      dateDep:true,  get:function(s,e){ return modisNDVI(s,e); }},
+  firms: {name:'Fire Detections · FIRMS (Terra+Aqua combined)', vis:VIS.fire,      dateDep:true,  get:function(s,e){ return firmsFireCount(s,e); }},
+  mod14: {name:'Fire Detections · MOD14A1 (Terra daily, alt)',  vis:VIS.fire,      dateDep:true,  get:function(s,e){ return mod14Fire(s,e); }},
+  myd14: {name:'Fire Detections · MYD14A1 (Aqua daily, alt)',   vis:VIS.fire,      dateDep:true,  get:function(s,e){ return myd14Fire(s,e); }},
+  ntl:   {name:'Nighttime Lights · VIIRS Annual',               vis:VIS.ntl,       dateDep:true,  get:function(s){ return viirsNTL(parseInt(s.split('-')[0])); }},
+  elev:  {name:'Elevation (m) · FABDEM 30m',                    vis:VIS.elev,      dateDep:false, get:function(){ return elevation; }},
+  slope: {name:'Slope (%) · FABDEM 30m',                        vis:VIS.slope,     dateDep:false, get:function(){ return slopePct; }},
+  hill:  {name:'Hillshade · FABDEM 30m',                        vis:VIS.hillshade, dateDep:false, get:function(){ return hillshade; }}
+};
+var satLayerRefs = {};  // key → live ui.Map.Layer reference
+var satChecked   = {};  // key → boolean (checkbox state)
+
+function refreshSatLayer(key) {
+  var def = SAT_DEFS[key];
+  if (satLayerRefs[key]) { Map.layers().remove(satLayerRefs[key]); delete satLayerRefs[key]; }
+  if (!satChecked[key]) return;
+  var img = def.dateDep ? def.get(startBox.getValue(), endBox.getValue()) : def.get();
+  satLayerRefs[key] = Map.addLayer(img, def.vis, def.name, true, 0.85);
+}
+function refreshAllSatLayers() {
+  Object.keys(SAT_DEFS).forEach(refreshSatLayer);
+}
+function satCheckbox(key) {
+  satChecked[key] = false;
+  return ui.Checkbox({
+    label: SAT_DEFS[key].name,
+    value: false,
+    onChange: function(checked){ satChecked[key] = checked; refreshSatLayer(key); },
+    style: {fontSize:'11px', color:CLR.text, margin:'3px 4px'}
+  });
+}
+
+// Main left panel
+var panel = ui.Panel({style:{
+  width:'395px', padding:'10px 6px',
+  backgroundColor: CLR.panel
+}});
+
+// Title block
+panel.add(lbl('UP AWD Crop Suitability Dashboard', {
+  fontWeight:'bold', fontSize:'17px', color:CLR.accent, margin:'4px 0 1px 6px'}));
+panel.add(lbl('Alternate Wetting & Drying  ·  Kharif Paddy  ·  75 Districts', {
+  fontSize:'10px', color:CLR.muted, margin:'0 0 1px 6px'}));
+panel.add(lbl('GorZog  |  project: hannibal-is-at-the-gates', {
+  fontSize:'10px', color:CLR.muted, margin:'0 0 6px 6px'}));
+panel.add(hLine());
+
+// ── Date range for dynamic satellite layers ──
+panel.add(divider('Satellite Layer Date Range'));
+var startBox = ui.Textbox({value:'2024-06-01', style:{margin:'2px 4px', width:'174px'},
+  onChange: function(){ refreshAllSatLayers(); }});
+var endBox   = ui.Textbox({value:'2024-11-30', style:{margin:'2px 4px', width:'174px'},
+  onChange: function(){ refreshAllSatLayers(); }});
+panel.add(ui.Panel([
+  ui.Panel([lbl('From', {fontSize:'10px',color:CLR.muted}), startBox],
+    ui.Panel.Layout.flow('vertical'), {backgroundColor:CLR.panel}),
+  ui.Panel([lbl('To',   {fontSize:'10px',color:CLR.muted}), endBox],
+    ui.Panel.Layout.flow('vertical'), {backgroundColor:CLR.panel})
+], ui.Panel.Layout.flow('horizontal'), {backgroundColor:CLR.panel}));
+
+// ── Layer selector (AWD choropleth + per-criterion scores only — ──
+// ── satellite rasters now live in the separate panel as checkboxes) ──
+panel.add(divider('Active AWD Map Layer'));
+var LAYERS = [
+  '🌾  AWD Suitability — Limiting Factor',
+  '⚖️  AWD Suitability — Weighted Score',
+  '📊  Score: Temperature',
+  '📊  Score: Irrigation Density',
+  '📊  Score: Groundwater',
+  '📊  Score: Sand / Texture',
+  '📊  Score: SOC',
+  '📊  Score: Soil Moisture'
+];
+var layerSel = ui.Select({items:LAYERS, value:LAYERS[0], onChange:draw,
+  style:{width:'378px', margin:'2px 4px'}});
+panel.add(layerSel);
+
+// ── Scoring method ──
+panel.add(divider('Scoring Method'));
+var methodSel = ui.Select({
+  items:['Limiting Factor  (conservative, FAO minimum law)',
+         'Weighted Score  (compensatory, 5 criteria)'],
+  value:'Limiting Factor  (conservative, FAO minimum law)',
+  onChange: draw,
+  style:{width:'378px', margin:'2px 4px'}
+});
+panel.add(methodSel);
+panel.add(lbl('LF: GW>100% · Sand≥50% · SM<texture-min → EXCLUDED; else min class', {
+  fontSize:'10px', color:CLR.muted, margin:'1px 0 0 6px'}));
+panel.add(lbl('WS: only RF excess excluded; Temp+Irrig+GW+SOC+SM weighted (1/5 each)', {
+  fontSize:'10px', color:CLR.muted, margin:'1px 0 4px 6px'}));
+
+// ── Threshold sliders ──
+panel.add(divider('AWD Threshold Tuning  (drives Recompute)'));
+
+function slider(label, min, max, val, step, cb) {
+  var sl = ui.Slider({min:min, max:max, value:val, step:step,
+    onChange:cb, style:{stretch:'horizontal', margin:'0 4px 0 2px'}});
+  panel.add(ui.Panel([
+    lbl(label, {fontSize:'10px', color:CLR.muted, width:'185px', margin:'3px 4px 0 6px'}),
+    sl
+  ], ui.Panel.Layout.flow('horizontal'), {backgroundColor:CLR.panel}));
+  return sl;
+}
+
+// Temperature
+panel.add(lbl('● Temperature (°C)', {fontSize:'11px', color:CLR.text, margin:'4px 0 2px 6px'}));
+slider('Excl. Min (°C)',       5, 25, T.te_lo, 0.5, function(v){T.te_lo=v;});
+slider('Excl. Max (°C)',      35, 50, T.te_hi, 0.5, function(v){T.te_hi=v;});
+slider('High Zone Min (°C)',  20, 30, T.te_mh, 0.5, function(v){T.te_mh=v;});
+slider('High→Low Breakpt.',   28, 40, T.te_hl, 0.5, function(v){T.te_hl=v;});
+
+// Groundwater
+panel.add(lbl('● Groundwater Extraction (%)', {fontSize:'11px', color:CLR.text, margin:'6px 0 2px 6px'}));
+slider('Excl. threshold (%)', 80, 120, T.gw_ex,  1, function(v){T.gw_ex=v;});
+slider('Low threshold (%)',   60, 105, T.gw_lo,  1, function(v){T.gw_lo=v;});
+slider('Mod threshold (%)',   40,  95, T.gw_md,  1, function(v){T.gw_md=v;});
+
+// Sand
+panel.add(lbl('● Sand Content (%)', {fontSize:'11px', color:CLR.text, margin:'6px 0 2px 6px'}));
+slider('Excl. threshold (%)', 30, 70, T.sx_ex, 1, function(v){T.sx_ex=v;});
+slider('Low threshold (%)',   20, 60, T.sx_lo, 1, function(v){T.sx_lo=v;});
+slider('Mod threshold (%)',   10, 45, T.sx_md, 1, function(v){T.sx_md=v;});
+
+// Irrigation density
+panel.add(lbl('● Irrigation Density (/1000 ha) Cropland only', {fontSize:'11px', color:CLR.text, margin:'6px 0 2px 6px'}));
+slider('Low cutoff',  50, 200, T.ir_lo, 5, function(v){T.ir_lo=v;});
+slider('Mod cutoff', 100, 400, T.ir_md, 5, function(v){T.ir_md=v;});
+
+// Soil Moisture
+panel.add(lbl('● Soil Moisture Thresholds (m³/m³)', {fontSize:'11px', color:CLR.text, margin:'6px 0 2px 6px'}));
+slider('Clay excl.',  0.18, 0.35, T.sm_cl_ex, 0.005, function(v){T.sm_cl_ex=v;});
+slider('Clay Low',   0.25, 0.38, T.sm_cl_lo,  0.005, function(v){T.sm_cl_lo=v;});
+slider('Loam excl.', 0.05, 0.20, T.sm_ll_ex,  0.005, function(v){T.sm_ll_ex=v;});
+slider('Loam Low',   0.10, 0.25, T.sm_ll_lo,  0.005, function(v){T.sm_ll_lo=v;});
+
+// SOC
+panel.add(lbl('● Soil Organic Carbon (g/kg)', {fontSize:'11px', color:CLR.text, margin:'6px 0 2px 6px'}));
+slider('Excl. (< this)',  0,  5,  T.so_ex, 0.5, function(v){T.so_ex=v;});
+slider('Mod break (≥)',   5, 15,  T.so_md, 0.5, function(v){T.so_md=v;});
+
+// ── Weight sliders ──
+panel.add(divider('Weighted Model — Criterion Weights'));
+panel.add(lbl('Soil Texture weight = 0 ', {
+  fontSize:'10px', color:CLR.orange, margin:'0 0 4px 6px'}));
+
+function wSlider(label, key) {
+  slider(label, 0.0, 0.5, W[key], 0.01, function(v){W[key]=v;});
+}
+wSlider('Temperature',   'temp');
+wSlider('Irrigation',    'irrig');
+wSlider('Groundwater',   'gw');
+wSlider('SOC',           'soc');
+wSlider('Soil Moisture', 'sm');
+
+// ── Action buttons (fixed: colored Panel+Label, not ui.Button) ──
+panel.add(actionButton('▶  Recompute Suitability', CLR.btnG, draw));
+panel.add(actionButton('⬇  Export Scored Districts → Google Drive (CSV)', CLR.btnB, exportScored));
+
+// ── Legend ──
+panel.add(divider('Suitability Legend'));
+var legItems = [
+  {c:'#d73027', t:'0 — Excluded (hard gate breached)'},
+  {c:'#fc8d59', t:'1 — Low suitability'},
+  {c:'#fee090', t:'2 — Moderate suitability'},
+  {c:'#1a9850', t:'3 — High suitability'}
+];
+legItems.forEach(function(it){
+  panel.add(ui.Panel([
+    lbl('█', {color:it.c, fontSize:'20px', margin:'0 6px 0 6px', backgroundColor:CLR.panel}),
+    lbl(it.t, {fontSize:'11px', color:CLR.text, margin:'2px 0 0 0', backgroundColor:CLR.panel})
+  ], ui.Panel.Layout.flow('horizontal'), {backgroundColor:CLR.panel, margin:'1px 0'}));
+});
+
+// ── Info + Chart panels ──
+panel.add(hLine());
+panel.add(divider('District Info  (click any district on map)'));
+var infoPanel  = ui.Panel({style:{backgroundColor:CLR.panel, margin:'0 4px'}});
+panel.add(infoPanel);
+var chartPanel = ui.Panel({style:{backgroundColor:CLR.panel, margin:'4px'}});
+panel.add(chartPanel);
+
+// ════════════════════════════════════════════════════════
+// SEPARATE PANEL: Satellite & EO Products
+// Independent visibility checkboxes — each layer toggles on/off and
+// stacks with whatever else is showing (AWD choropleth + any other
+// checked satellite layer), instead of the old single-select dropdown
+// that could only show one satellite layer at a time.
+// ════════════════════════════════════════════════════════
+var satPanel = ui.Panel({style:{
+  width:'330px', padding:'10px 6px', backgroundColor: CLR.panel
+}});
+
+satPanel.add(lbl('Satellite & EO Layers', {
+  fontWeight:'bold', fontSize:'16px', color:CLR.accent, margin:'4px 0 1px 6px'}));
+satPanel.add(lbl('Independently toggleable · stacks with the AWD layer', {
+  fontSize:'10px', color:CLR.muted, margin:'0 0 6px 6px'}));
+satPanel.add(hLine());
+
+satPanel.add(divider('Climate & Vegetation'));
+satPanel.add(satCheckbox('temp'));
+satPanel.add(satCheckbox('cv'));
+satPanel.add(satCheckbox('era5'));
+satPanel.add(satCheckbox('ndvi'));
+
+satPanel.add(divider('Fire Detection'));
+satPanel.add(lbl(
+  'FIRMS rasterizes the LANCE near-real-time MODIS fire/thermal-anomaly ' +
+  'product (the standard MOD14/MYD14 algorithm, Terra+Aqua combined). ' +
+  'Each daily image already masks out non-fire pixels, so only genuine ' +
+  'hotspot detections render as colored cells — everything else stays ' +
+  'transparent.',
+  {fontSize:'9.5px', color:CLR.muted, margin:'1px 6px 6px 6px'}
+));
+satPanel.add(satCheckbox('firms'));
+satPanel.add(satCheckbox('mod14'));
+satPanel.add(satCheckbox('myd14'));
+satPanel.add(lbl(
+  '⚠ Fire detections are sparse outside the stubble-burning window ' +
+  '(roughly Oct–Nov). If FIRMS shows nothing, try MOD14A1/MYD14A1 ' +
+  '(per-satellite daily 1km, more consistent coverage) or widen the ' +
+  'date range above.',
+  {fontSize:'9.5px', color:CLR.orange, margin:'2px 6px 8px 6px'}
+));
+
+satPanel.add(divider('Human Activity'));
+satPanel.add(satCheckbox('ntl'));
+
+satPanel.add(divider('Terrain'));
+satPanel.add(satCheckbox('elev'));
+satPanel.add(satCheckbox('slope'));
+satPanel.add(satCheckbox('hill'));
+
+satPanel.add(hLine());
+satPanel.add(actionButton('🔄  Refresh Active Satellite Layers', CLR.btnB, refreshAllSatLayers));
+satPanel.add(lbl('(auto-runs when you check/uncheck a layer or change dates)', {
+  fontSize:'9px', color:CLR.muted, margin:'2px 0 8px 6px'}));
+
+// ── Ag Catalogue (moved here — thematically belongs with EO layers) ──
+satPanel.add(divider('Agriculture Datasets in GEE'));
+var catData = [
+  {c:CLR.green,  t:'MOD13A2  NDVI/EVI 16-day 1km (MODIS)'},
+  {c:CLR.green,  t:'MOD15A2H LAI & FPAR 8-day 500m'},
+  {c:CLR.green,  t:'MOD17A2H Gross Primary Productivity'},
+  {c:CLR.green,  t:'MCD12Q1  Land Cover Annual (MODIS)'},
+  {c:CLR.green,  t:'MCD64A1  Burned Area Monthly 500m'},
+  {c:CLR.green,  t:'FIRMS    Active Fire daily (MODIS)'},
+  {c:CLR.green,  t:'MOD14A1 / MYD14A1  Fire & Thermal Anomaly Daily'},
+  {c:CLR.green,  t:'GFSAD1000_V0 Irrigated Cropland 1km'},
+  {c:CLR.green,  t:'JRC/GSW1_4  Global Surface Water'},
+  {c:CLR.green,  t:'ERA5-Land MONTHLY_AGGR: SM, rain, T'},
+  {c:CLR.green,  t:'GPM IMERG Monthly precipitation'},
+  {c:CLR.green,  t:'CHIRPS Daily rainfall (5km)'},
+  {c:CLR.green,  t:'CFSV2 FOR6H_HARMONIZED (ET, Temp, RF)'},
+  {c:CLR.green,  t:'VIIRS DNB ANNUAL_V21 Night Lights'},
+  {c:CLR.accent, t:'─ Community Catalog ─'},
+  {c:CLR.orange, t:'FABDEM 30m (bldg+veg removed DEM)'},
+  {c:CLR.orange, t:'OpenLandMap SOL Sand/Clay/SOC'},
+  {c:CLR.orange, t:'GRACE MASS_GRIDS_V04 GW anomaly'},
+  {c:CLR.orange, t:'WorldPop 100m Population 2015-2030'},
+  {c:CLR.orange, t:'ESRI 10m Annual LULC 2017-2025'},
+  {c:CLR.orange, t:'SoilGrids 250m (ISRIC)'},
+];
+catData.forEach(function(it){
+  satPanel.add(lbl('• '+it.t, {fontSize:'10px', color:it.c, margin:'1px 0 1px 6px'}));
+});
+
+// ── SECTION 7 : DRAW FUNCTION ─────────────────────────────
+var AWD_BUILDERS = {};
+AWD_BUILDERS[LAYERS[0]] = function(){ return {img:buildChoro('lf'), name:'AWD — Limiting Factor'}; };
+AWD_BUILDERS[LAYERS[1]] = function(){ return {img:buildChoro('wc'), name:'AWD — Weighted'}; };
+AWD_BUILDERS[LAYERS[2]] = function(){ return {img:buildChoro('st'), name:'Score: Temperature'}; };
+AWD_BUILDERS[LAYERS[3]] = function(){ return {img:buildChoro('si'), name:'Score: Irrigation'}; };
+AWD_BUILDERS[LAYERS[4]] = function(){ return {img:buildChoro('sg'), name:'Score: Groundwater'}; };
+AWD_BUILDERS[LAYERS[5]] = function(){ return {img:buildChoro('sx'), name:'Score: Sand'}; };
+AWD_BUILDERS[LAYERS[6]] = function(){ return {img:buildChoro('sc'), name:'Score: SOC'}; };
+AWD_BUILDERS[LAYERS[7]] = function(){ return {img:buildChoro('sm'), name:'Score: Soil Moisture'}; };
+
+var awdLayerRef = null, boundaryLayerRef = null;
+
+function draw() {
+  // Only touch the AWD layer itself — satellite checkbox layers (and
+  // their order) are left alone so toggling them isn't disturbed by a
+  // Recompute / method-switch / district click elsewhere in the panel.
+  if (awdLayerRef) { Map.layers().remove(awdLayerRef); awdLayerRef = null; }
+  var build = AWD_BUILDERS[layerSel.getValue()];
+  if (build) {
+    var b = build();
+    awdLayerRef = Map.addLayer(b.img, VIS.suit, b.name, true, 0.88);
+  }
+  if (!boundaryLayerRef) {
+    boundaryLayerRef = Map.addLayer(
+      upDistricts.style({color:'#ffffff', fillColor:'00000000', width:0.8}),
+      {}, 'District Boundaries', true);
+  }
+}
+
+// ── SECTION 8 : CLICK HANDLER ────────────────────────────
+Map.onClick(function(coords) {
+  var pt = ee.Geometry.Point([coords.lon, coords.lat]);
+  infoPanel.widgets().reset([
+    lbl('↻ Identifying district…', {fontSize:'11px', color:CLR.muted})]);
+  chartPanel.widgets().reset([]);
+
+  upDistricts.filterBounds(pt).first().get('DISTRICT').evaluate(function(name) {
+    if (!name) {
+      infoPanel.widgets().reset([lbl('Click inside UP state boundary.', {color:CLR.red, fontSize:'11px'})]);
+      return;
+    }
+
+    // Find district record
+    var d = null;
+    DD.forEach(function(x){ if (x.d === name) d = x; });
+    if (!d) {
+      infoPanel.widgets().reset([lbl('⚠ No data found for: '+name, {color:CLR.orange})]);
+      return;
+    }
+
+    var s  = score(d);
+    var LF_CLASS = ['EXCLUDED','Low','Moderate','High'];
+    var LF_COL  = [CLR.red, CLR.orange, CLR.orange, CLR.green];
+
+    infoPanel.widgets().reset();
+
+    // Header
+    infoPanel.add(lbl('◉  '+name, {fontWeight:'bold', fontSize:'14px',
+      color:CLR.accent, margin:'4px 0 6px 0'}));
+
+    function row(label, val, col) {
+      infoPanel.add(ui.Panel([
+        lbl(label, {fontSize:'11px', color:CLR.muted, width:'165px'}),
+        lbl(val,   {fontSize:'11px', color:col||CLR.text, fontWeight:'bold'})
+      ], ui.Panel.Layout.flow('horizontal'),
+      {backgroundColor:CLR.panel, margin:'1px 0'}));
+    }
+
+    row('AWD Limiting Factor:', LF_CLASS[s.lf]+' ('+s.lf+')',   LF_COL[s.lf]);
+    row('AWD Weighted Score:', LF_CLASS[s.wc]+' ['+s.ws.toFixed(3)+']', LF_COL[s.wc]);
+    infoPanel.add(lbl('─────────────────────────────', {fontSize:'10px', color:CLR.muted, margin:'4px 0 4px 0'}));
+    row('Water Balance Gate:', d.wb==='OK'?'✓ Deficit — eligible':'✗ EXCESS — excluded',
+                               d.wb==='OK'?CLR.green:CLR.red);
+    row('Seasonal RF (mm):', d.rf.toFixed(0)+' mm');
+    row('Total Water Demand:', d.twd.toFixed(0)+' mm');
+    row('Temperature:',       d.t.toFixed(1)+' °C  →  score '+s.st);
+    row('Irrigation density:', d.ir.toFixed(1)+' /kha  →  score '+s.si);
+    row('Groundwater stage:', d.gw.toFixed(1)+' %  →  score '+s.sg);
+    row('Sand content:',      d.sx.toFixed(1)+' %  →  score '+s.sx);
+    row('SOC:',               d.soc.toFixed(2)+' g/kg  →  score '+s.sc);
+    row('Soil Moisture:',     d.sm.toFixed(3)+' m³/m³ ['+d.tx+']  →  '+s.sm);
+    infoPanel.add(lbl('─────────────────────────────', {fontSize:'10px', color:CLR.muted, margin:'4px 0 2px 0'}));
+    infoPanel.add(lbl('Exclusion reason(s):', {fontSize:'10px', color:CLR.muted}));
+    var reasons = [];
+    if (d.wb==='EXCL')  reasons.push('RF > Water Demand (excess)');
+    if (s.sg===0)       reasons.push('GW > '+T.gw_ex+'% (over-exploited)');
+    if (s.sx===0)       reasons.push('Sand >= '+T.sx_ex+'%');
+    if (s.sm===0)       reasons.push('SM < '+d.tx+' critical min ('+T['sm_'+d.tx.substring(0,2)+'_ex']+')');
+    infoPanel.add(lbl(reasons.length ? reasons.join(' | ') : 'None — suitability criteria met',
+      {fontSize:'11px', color: reasons.length ? CLR.red : CLR.green, margin:'1px 0 4px 0'}));
+
+    // NDVI time series chart
+    var ts = ee.ImageCollection('MODIS/061/MOD13A2')
+      .filterBounds(pt).filterDate(startBox.getValue(), endBox.getValue()).select('NDVI')
+      .map(function(i){ return i.multiply(0.0001).copyProperties(i,['system:time_start']); });
+
+    chartPanel.widgets().reset([
+      ui.Chart.image.series({imageCollection:ts, region:pt, scale:1000})
+        .setChartType('LineChart')
+        .setOptions({
+          title:'NDVI Time Series — '+name,
+          lineWidth:2, pointSize:4, colors:['#1a7f37'],
+          legend:{position:'none'},
+          backgroundColor:'#ffffff',
+          chartArea:{backgroundColor:'#ffffff'},
+          titleTextStyle:{color:'#1f2328'},
+          vAxis:{title:'NDVI', minValue:0, maxValue:1,
+            textStyle:{color:'#1f2328'}, titleTextStyle:{color:'#57606a'}},
+          hAxis:{title:'Date', format:'MMM yy',
+            textStyle:{color:'#1f2328'}, titleTextStyle:{color:'#57606a'}}
+        })
+    ]);
+  });
+});
+
+// ── SECTION 9 : EXPORT ────────────────────────────────────
+function exportScored() {
+  var lfD = scoreDict('lf'), wcD = scoreDict('wc');
+  var wsD = (function(){
+    var o={};
+    DD.forEach(function(d){ var s=score(d); o[d.d]=s.ws; });
+    return ee.Dictionary(o);
+  })();
+
+  var withScores = upDistricts.map(function(f) {
+    var n = f.get('DISTRICT');
+    return f.set({
+      'AWD_LF_Score': ee.Number(lfD.get(n,-1)),
+      'AWD_W_Class':  ee.Number(wcD.get(n,-1)),
+      'AWD_W_Raw':    ee.Number(wsD.get(n,-1))
+    });
+  });
+
+  Export.table.toDrive({
+    collection: withScores,
+    description: 'UP_AWD_Scored_Districts',
+    fileFormat: 'CSV',
+    selectors: ['DISTRICT','AWD_LF_Score','AWD_W_Class','AWD_W_Raw']
+  });
+  print('✅ Export task submitted — check Tasks tab for UP_AWD_Scored_Districts.csv');
+}
+
+// ── SECTION 10 : INIT ─────────────────────────────────────
+ui.root.add(panel);
+ui.root.add(satPanel);
+draw();
+refreshAllSatLayers();
+
+// ── Agriculture Catalog Print ──────────────────────────────
+print('══════════════════════════════════════════════');
+print('  GEE AGRICULTURE DATASET CATALOG — KEY IDs  ');
+print('══════════════════════════════════════════════');
+print('── Official GEE Catalog (Agriculture) ──');
+print('  MODIS/061/MOD13A2           NDVI/EVI 16-day 1 km');
+print('  MODIS/061/MCD12Q1           Land Cover Annual');
+print('  MODIS/061/MOD15A2H          LAI & FPAR 8-day 500m');
+print('  MODIS/061/MOD17A2H          Gross Primary Productivity 8-day');
+print('  MODIS/061/MCD64A1           Burned Area Monthly 500m');
+print('  FIRMS                       Active Fire (MODIS daily)');
+print('  NASA/FIRMS/suomi_viirs_c2/Global  VIIRS Active Fire');
+print('  USGS/GFSAD1000_V0           Irrigated vs Rainfed Cropland 1km');
+print('  USGS/GFSAD30/GLOBAL         Cropland Extent 30m');
+print('  JRC/GSW1_4/GlobalSurfaceWater     Surface Water History');
+print('  ECMWF/ERA5_LAND/MONTHLY_AGGR      Climate, SM, Precip (monthly)');
+print('  NASA/GPM_L3/IMERG_MONTHLY_V07     Precipitation (IMERG)');
+print('  UCSB-CHG/CHIRPS/DAILY       Rainfall Analysis 5km');
+print('  NOAA/CFSV2/FOR6H_HARMONIZED Climate Forecast System 6hr');
+print('  NOAA/VIIRS/DNB/ANNUAL_V21   Nighttime Lights Annual');
+print('  NASA/GRACE/MASS_GRIDS_V04/LAND    Groundwater Storage Anomaly');
+print('');
+print('── Community Catalog (gee-community-catalog.org) ──');
+print('  projects/sat-io/open-datasets/FABDEM         Bldg+Veg removed DEM 30m');
+print('  OpenLandMap/SOL/SOL_SAND-WFRACTION_...M/v02  Sand fraction by depth');
+print('  OpenLandMap/SOL/SOL_CLAY-WFRACTION_...M/v02  Clay fraction by depth');
+print('  OpenLandMap/SOL/SOL_ORGANIC-CARBON_...M/v02  SOC g/kg by depth');
+print('  projects/sat-io/open-datasets/WorldPop        Population 100m 2015-2030');
+print('  projects/sat-io/open-datasets/ESA_LULC_Annual ESRI 10m LULC 2017-2025');
+print('  projects/sat-io/open-datasets/GHSL/GHS_SMOD_V2-0  Settlement 2023');
+print('  projects/soilgrids-isric/sand_mean            SoilGrids 250m Sand');
+print('  projects/soilgrids-isric/clay_mean            SoilGrids 250m Clay');
+print('  projects/soilgrids-isric/ocd_mean             SoilGrids 250m SOC');
+print('');
+print('══════════════════════════════════════════════');
+print('✅ UP AWD Dashboard v1.1 — 75 districts | 8 AWD layers | 11 satellite layers | 2 methods');
+print('📌 Two panels: AWD Suitability & Scoring (left) | Satellite & EO Layers (right)');
+print('🛰️  Satellite layers are now independent checkboxes — stack as many as you like');
+print('🔥 FIRMS masking bug fixed; MOD14A1/MYD14A1 added as alt fire products');
+print('📌 Click a district to see full score breakdown + NDVI time series');
+print('🎛️  Adjust sliders and click ▶ Recompute to apply new thresholds');
